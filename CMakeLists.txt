@@ -15,6 +15,7 @@ add_executable(uxplay-windows WIN32
     src/main.cpp
     src/mainwindow.cpp
     src/airplayworker.cpp
+    src/borderlessvideo.cpp
     src/sessionlog.cpp
     src/logviewer.cpp
     src/mdns_responder.cpp
