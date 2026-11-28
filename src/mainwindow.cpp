@@ -21,6 +21,8 @@
 #include <QPushButton>
 #include <QProcessEnvironment>
 #include <QSettings>
+#include <QSet>
+#include <QSharedPointer>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QSystemTrayIcon>
@@ -33,7 +35,25 @@
 struct RenameData {
     DWORD pid;
     QString newTitle;
+    QSet<HWND> *borderlessWindows = nullptr;
 };
+
+// Removes the native title bar and resizable borders from a window.
+void makeWindowBorderless(HWND hwnd) {
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    style &= ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU |
+               WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_DLGFRAME);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    exStyle &= ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+
+    // Force the frame change to take effect immediately.
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                 SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
 
 // Callback method that Windows calls for every opened window
 BOOL CALLBACK EnumWindowsProcRename(HWND hwnd, LPARAM lParam) {
@@ -47,8 +67,13 @@ BOOL CALLBACK EnumWindowsProcRename(HWND hwnd, LPARAM lParam) {
             QString title = QString::fromLocal8Bit(windowTitle);
             
             if (title.contains("Direct") && title.contains("enderer")) {
-                qInfo("Found renderer window; updating its title.");
+                qInfo("Found renderer window; updating its title and removing its border.");
                 SetWindowTextW(hwnd, reinterpret_cast<const wchar_t*>(data->newTitle.utf16()));
+
+                if (data->borderlessWindows && !data->borderlessWindows->contains(hwnd)) {
+                    makeWindowBorderless(hwnd);
+                    data->borderlessWindows->insert(hwnd);
+                }
                 return FALSE;
             }
         }
@@ -157,6 +182,7 @@ QStringList MainWindow::getArgumentsFromFile() {
 void MainWindow::setupUI() {
     setWindowTitle("uxplay-windows");
     setWindowIcon(QApplication::windowIcon());
+    setWindowFlag(Qt::FramelessWindowHint, true);
     setFixedSize(320, 310);
 
     auto *central = new QWidget(this);
@@ -428,16 +454,10 @@ void MainWindow::onAirplayStarted() {
 
     qInfo("AirPlay server started.");
 
-    // Only explicitly selected Direct3D sinks are known to support Alt+Enter.
-    // Leave automatically selected GStreamer sink windows unchanged.
-    if (!m_rendererCombo ||
-        m_rendererCombo->currentData().toString() == "auto") {
-        return;
-    }
-
-    // Rename the video window when it pops up.
+    // Rename the video window and strip its border when it pops up.
     QTimer *monitorTimer = new QTimer(this);
-    connect(monitorTimer, &QTimer::timeout, this, [this, monitorTimer]() {
+    auto borderlessWindows = QSharedPointer<QSet<HWND>>::create();
+    connect(monitorTimer, &QTimer::timeout, this, [this, monitorTimer, borderlessWindows]() {
         if (!m_running) {
             monitorTimer->stop();
             monitorTimer->deleteLater();
@@ -446,7 +466,8 @@ void MainWindow::onAirplayStarted() {
 
         RenameData info;
         info.pid = GetCurrentProcessId();
-        info.newTitle = "AirPlay Video Stream (ALT+ENTER for Fullscreen)"; 
+        info.newTitle = "AirPlay Video Stream (ALT+ENTER for Fullscreen)";
+        info.borderlessWindows = borderlessWindows.data();
 
         EnumWindows(EnumWindowsProcRename, reinterpret_cast<LPARAM>(&info));
     });
