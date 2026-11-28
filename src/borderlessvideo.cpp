@@ -4,6 +4,7 @@
 
 #include <cwchar>
 #include <cwctype>
+#include <map>
 
 namespace {
 
@@ -52,6 +53,51 @@ UINT dpiForWindow(HWND hwnd) {
         }
     }
     return 96;
+}
+
+// Remembers the pre-snap rectangle of each vertically maximized window.
+std::map<HWND, RECT> &verticalSnapRects() {
+    static std::map<HWND, RECT> rects;
+    return rects;
+}
+
+// Native-style vertical snap: grow the window to the full work-area height
+// without changing its width or horizontal position. A second call restores
+// the original rectangle.
+void toggleVerticalMaximize(HWND hwnd) {
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) {
+        return;
+    }
+
+    auto &saved = verticalSnapRects();
+    auto it = saved.find(hwnd);
+
+    if (it != saved.end()) {
+        const RECT restored = it->second;
+        SetWindowPos(hwnd, nullptr,
+                     restored.left, restored.top,
+                     restored.right - restored.left,
+                     restored.bottom - restored.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        saved.erase(it);
+        return;
+    }
+
+    RECT current;
+    if (!GetWindowRect(hwnd, &current)) {
+        return;
+    }
+    saved[hwnd] = current;
+
+    const RECT work = info.rcWork;
+    SetWindowPos(hwnd, nullptr,
+                 current.left, work.top,
+                 current.right - current.left,
+                 work.bottom - work.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 bool coversFullMonitor(HWND hwnd) {
@@ -133,9 +179,19 @@ LRESULT CALLBACK borderlessWndProc(
         return result;
     }
 
+    case WM_NCLBUTTONDBLCLK:
+        // Double-clicking the top or bottom resize border snaps the window
+        // vertically, like a native window.
+        if (wParam == HTTOP || wParam == HTBOTTOM) {
+            toggleVerticalMaximize(hwnd);
+            return 0;
+        }
+        return CallWindowProcW(oldProc, hwnd, message, wParam, lParam);
+
     case WM_DESTROY: {
         const LRESULT result = CallWindowProcW(
             oldProc, hwnd, message, wParam, lParam);
+        verticalSnapRects().erase(hwnd);
         RemovePropW(hwnd, kOldProcProp);
         return result;
     }
@@ -202,6 +258,12 @@ void applyBorderlessVideoWindow(HWND hwnd) {
     exStyle &= ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE |
                  WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+
+    // Make sure double-click notifications are delivered for the border.
+    LONG_PTR classStyle = GetWindowLongPtrW(hwnd, GCL_STYLE);
+    if ((classStyle & CS_DBLCLKS) == 0) {
+        SetWindowLongPtrW(hwnd, GCL_STYLE, classStyle | CS_DBLCLKS);
+    }
 
     // Recalculate the frame without changing position, size, z-order or focus.
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
