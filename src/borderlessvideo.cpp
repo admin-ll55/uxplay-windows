@@ -210,8 +210,8 @@ void correctVideoWindowAspect(HWND hwnd) {
 
     int left = window.left + (width - targetWidth) / 2;
     int top = window.top + (height - targetHeight) / 2;
-    left = (std::max)(left, work.left);
-    top = (std::max)(top, work.top);
+    left = (std::max)(left, static_cast<int>(work.left));
+    top = (std::max)(top, static_cast<int>(work.top));
     if (left + targetWidth > work.right) {
         left = work.right - targetWidth;
     }
