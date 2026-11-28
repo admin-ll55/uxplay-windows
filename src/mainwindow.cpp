@@ -454,6 +454,7 @@ void MainWindow::onAirplayStarted() {
             info.pid = GetCurrentProcessId();
             info.newTitle =
                 "AirPlay Video Stream (drag to move, edges to resize, "
+                "double-click top edge to max vertically, "
                 "ALT+ENTER for Fullscreen)";
 
             EnumWindows(EnumWindowsProcRename,
