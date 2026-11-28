@@ -19,6 +19,23 @@ constexpr int kResizeBorderLogical = 8;
 constexpr int kMinWidthLogical = 320;
 constexpr int kMinHeightLogical = 180;
 
+// The GStreamer sink window lives on its own thread while this module is
+// driven from the GUI thread timer, so every shared container is guarded by
+// this critical section.
+CRITICAL_SECTION &stateLock() {
+    static CRITICAL_SECTION lock = [] {
+        CRITICAL_SECTION created;
+        InitializeCriticalSection(&created);
+        return created;
+    }();
+    return lock;
+}
+
+struct StateLockGuard {
+    StateLockGuard() { EnterCriticalSection(&stateLock()); }
+    ~StateLockGuard() { LeaveCriticalSection(&stateLock()); }
+};
+
 bool containsCaseInsensitive(const wchar_t *haystack, const wchar_t *needle) {
     if (!haystack || !needle || !*needle) {
         return false;
@@ -74,7 +91,17 @@ std::map<HWND, bool> &sizeMoveActive() {
     return active;
 }
 
-bool coversFullMonitor(HWND hwnd);
+bool isSizeMoveActive(HWND hwnd) {
+    StateLockGuard guard;
+    auto &map = sizeMoveActive();
+    auto it = map.find(hwnd);
+    return it != map.end() && it->second;
+}
+
+bool isVerticallySnapped(HWND hwnd) {
+    StateLockGuard guard;
+    return verticalSnapRects().count(hwnd) != 0;
+}
 
 // Adjusts a window rectangle so its client area matches the video's aspect
 // ratio. "edge" is the WMSZ_* drag handle supplied with WM_SIZING.
@@ -130,25 +157,34 @@ void toggleVerticalMaximize(HWND hwnd) {
         return;
     }
 
-    auto &saved = verticalSnapRects();
-    auto it = saved.find(hwnd);
+    bool restore = false;
+    RECT restored{};
+    RECT current;
+    if (!GetWindowRect(hwnd, &current)) {
+        return;
+    }
 
-    if (it != saved.end()) {
-        const RECT restored = it->second;
+    {
+        StateLockGuard guard;
+        auto &saved = verticalSnapRects();
+        auto it = saved.find(hwnd);
+        if (it != saved.end()) {
+            restore = true;
+            restored = it->second;
+            saved.erase(it);
+        } else {
+            saved[hwnd] = current;
+        }
+    }
+
+    if (restore) {
         SetWindowPos(hwnd, nullptr,
                      restored.left, restored.top,
                      restored.right - restored.left,
                      restored.bottom - restored.top,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        saved.erase(it);
         return;
     }
-
-    RECT current;
-    if (!GetWindowRect(hwnd, &current)) {
-        return;
-    }
-    saved[hwnd] = current;
 
     const RECT work = info.rcWork;
     SetWindowPos(hwnd, nullptr,
@@ -158,21 +194,43 @@ void toggleVerticalMaximize(HWND hwnd) {
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
-// Resizes the window so its client area matches the video aspect ratio if
-// black bars would otherwise be visible. Keeps the current height when the
-// resulting width fits the work area, otherwise keeps the width instead.
-// Does nothing while fullscreen or vertically snapped.
-void correctVideoWindowAspect(HWND hwnd) {
-    auto it = videoNativeSizes().find(hwnd);
-    if (it == videoNativeSizes().end()) {
-        return;
-    }
-    if (coversFullMonitor(hwnd) || verticalSnapRects().count(hwnd)) {
-        return;
+bool coversFullMonitor(HWND hwnd) {
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) {
+        return false;
     }
 
-    const SIZE video = it->second;
-    if (video.cx <= 0 || video.cy <= 0) {
+    RECT rect;
+    if (!GetWindowRect(hwnd, &rect)) {
+        return false;
+    }
+
+    return rect.left <= info.rcMonitor.left &&
+           rect.top <= info.rcMonitor.top &&
+           rect.right >= info.rcMonitor.right &&
+           rect.bottom >= info.rcMonitor.bottom;
+}
+
+// Resizes the window so its client area matches the video aspect ratio if
+// black bars would otherwise be visible. Never touches a window that is
+// fullscreen, vertically snapped, or currently being dragged/resized.
+void correctVideoWindowAspect(HWND hwnd) {
+    SIZE video{};
+    {
+        StateLockGuard guard;
+        auto it = videoNativeSizes().find(hwnd);
+        if (it == videoNativeSizes().end()) {
+            return;
+        }
+        video = it->second;
+    }
+
+    if (video.cx <= 0 || video.cy <= 0 ||
+        coversFullMonitor(hwnd) ||
+        isVerticallySnapped(hwnd) ||
+        isSizeMoveActive(hwnd)) {
         return;
     }
 
@@ -221,25 +279,6 @@ void correctVideoWindowAspect(HWND hwnd) {
 
     SetWindowPos(hwnd, nullptr, left, top, targetWidth, targetHeight,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-}
-
-bool coversFullMonitor(HWND hwnd) {
-    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) {
-        return false;
-    }
-
-    RECT rect;
-    if (!GetWindowRect(hwnd, &rect)) {
-        return false;
-    }
-
-    return rect.left <= info.rcMonitor.left &&
-           rect.top <= info.rcMonitor.top &&
-           rect.right >= info.rcMonitor.right &&
-           rect.bottom >= info.rcMonitor.bottom;
 }
 
 LRESULT CALLBACK borderlessWndProc(
@@ -311,26 +350,40 @@ LRESULT CALLBACK borderlessWndProc(
         }
         return CallWindowProcW(oldProc, hwnd, message, wParam, lParam);
 
-    case WM_ENTERSIZEMOVE:
+    case WM_ENTERSIZEMOVE: {
+        StateLockGuard guard;
         sizeMoveActive()[hwnd] = true;
         break;
+    }
 
-    case WM_EXITSIZEMOVE:
+    case WM_EXITSIZEMOVE: {
+        StateLockGuard guard;
         sizeMoveActive()[hwnd] = false;
         break;
+    }
 
     case WM_SIZING: {
-        auto it = videoNativeSizes().find(hwnd);
-        if (it != videoNativeSizes().end()) {
+        SIZE video{};
+        bool known = false;
+        {
+            StateLockGuard guard;
+            auto it = videoNativeSizes().find(hwnd);
+            if (it != videoNativeSizes().end()) {
+                known = true;
+                video = it->second;
+            }
+        }
+        if (known) {
             constrainRectToVideoAspect(
                 reinterpret_cast<RECT *>(lParam),
-                static_cast<UINT>(wParam), it->second);
+                static_cast<UINT>(wParam), video);
             return TRUE;
         }
         break;
     }
 
-    case WM_SIZE:
+    case WM_SIZE: {
+        StateLockGuard guard;
         // A programmatic resize (e.g. the sink sizing itself to the video)
         // tells us the native video dimensions. Interactive resizes are
         // already aspect-locked, and vertical snaps are intentional, so
@@ -343,10 +396,12 @@ LRESULT CALLBACK borderlessWndProc(
                 static_cast<LONG>(HIWORD(lParam))};
         }
         break;
+    }
 
     case WM_DESTROY: {
         const LRESULT result = CallWindowProcW(
             oldProc, hwnd, message, wParam, lParam);
+        StateLockGuard guard;
         verticalSnapRects().erase(hwnd);
         videoNativeSizes().erase(hwnd);
         sizeMoveActive().erase(hwnd);
@@ -357,6 +412,8 @@ LRESULT CALLBACK borderlessWndProc(
     default:
         return CallWindowProcW(oldProc, hwnd, message, wParam, lParam);
     }
+
+    return CallWindowProcW(oldProc, hwnd, message, wParam, lParam);
 }
 
 struct EnumContext {
@@ -377,10 +434,9 @@ BOOL CALLBACK enumVideoWindowsProc(HWND hwnd, LPARAM lParam) {
     GetClassNameW(hwnd, className, ARRAYSIZE(className));
     GetWindowTextW(hwnd, windowTitle, ARRAYSIZE(windowTitle));
 
-    // GStreamer sink windows use classes such as "GstD3D11VideoSink" or
-    // "GstD3D12VideoSink". Some builds instead title their window
-    // "Direct3D... renderer". Qt windows (class starting with "Qt") and any
-    // other window are left untouched.
+    // GStreamer sink windows use classes such as "GSTD3D11". Some builds
+    // instead title their window "Direct3D... renderer". Qt windows (class
+    // starting with "Qt") and any other window are left untouched.
     bool isVideoWindow = wcsncmp(className, L"Gst", 3) == 0;
     if (!isVideoWindow &&
         containsCaseInsensitive(windowTitle, L"direct") &&
@@ -441,6 +497,7 @@ void applyBorderlessVideoWindow(HWND hwnd) {
     // the current client rect as the initial native video size.
     RECT client;
     if (GetClientRect(hwnd, &client) && client.right > 0 && client.bottom > 0) {
+        StateLockGuard guard;
         videoNativeSizes()[hwnd] = SIZE{client.right, client.bottom};
     }
 }
